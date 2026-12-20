@@ -26,8 +26,8 @@
 #include <unistd.h>
 
 // Определения — внизу файла (после namespace memhook).
-extern "C" int memhook_test_stub(int);
-extern "C" int memhook_test_stub_replacement(int);
+extern "C" int memhook_demo_target(int);
+extern "C" int memhook_demo_replacement(int);
 
 namespace memhook {
 namespace {
@@ -111,13 +111,17 @@ InsnInfoX86 decodeX86_64(const uint8_t* p, size_t avail) {
     size_t i = 0;
     bool operand16 = false;
     bool rexW = false;
+    bool addr32 = false;  // префикс 0x67: 32-битная адресация меняет схему ModRM/SIB
 
     while (i < avail) {
         uint8_t b = p[i];
         if (b == 0x66) {
             operand16 = true;
             ++i;
-        } else if (b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x36 ||
+        } else if (b == 0x67) {
+            addr32 = true;
+            ++i;
+        } else if (b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x36 ||
                    b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65) {
             ++i;
         } else {
@@ -143,6 +147,7 @@ InsnInfoX86 decodeX86_64(const uint8_t* p, size_t avail) {
         return out;
     };
     auto consumeModrm = [&]() -> bool {
+        if (addr32) return false;  // 32-битную адресацию декодер не поддерживает
         if (i >= avail) return false;
         uint8_t modrm = p[i];
         uint8_t mod = static_cast<uint8_t>(modrm >> 6);
@@ -270,11 +275,9 @@ bool installHook(uintptr_t target, uintptr_t replacement) {
         return fail("install_hook: null target or replacement");
     }
     if (g_hooks.find(target) != g_hooks.end()) {
-        return fail("install_hook: target 0x" + [&] {
-            char b[32];
-            std::snprintf(b, sizeof(b), "%" PRIxPTR, target);
-            return std::string(b);
-        }() + " is already hooked");
+        char b[64];
+        std::snprintf(b, sizeof(b), "install_hook: target 0x%" PRIxPTR " is already hooked", target);
+        return fail(b);
     }
     RangeInfo info = findRange(target, 1);
     if (!info.ok || !info.x) {
@@ -352,7 +355,9 @@ bool installHook(uintptr_t target, uintptr_t replacement) {
     // Trampoline: [оригинал пролога][переход обратно в target+copiedLen]
     long pageSize = ::sysconf(_SC_PAGESIZE);
     if (pageSize <= 0) pageSize = 4096;
-    void* trampRaw = ::mmap(nullptr, static_cast<size_t>(pageSize), PROT_READ | PROT_WRITE | PROT_EXEC,
+    // RWX одним mmap запрещён W^X-политикой Android 10+ (targetSdk >= 29):
+    // аллоцируем RW, записываем trampoline и лишь затем понижаем до RX.
+    void* trampRaw = ::mmap(nullptr, static_cast<size_t>(pageSize), PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (trampRaw == MAP_FAILED) {
         return fail(std::string("install_hook: mmap trampoline failed: ") + std::strerror(errno));
@@ -372,6 +377,12 @@ bool installHook(uintptr_t target, uintptr_t replacement) {
 #endif
     __builtin___clear_cache(reinterpret_cast<char*>(tramp),
                             reinterpret_cast<char*>(tramp + copiedLen + patchSize));
+    if (::mprotect(trampRaw, static_cast<size_t>(pageSize), PROT_READ | PROT_EXEC) != 0) {
+        int savedErrno = errno;
+        ::munmap(trampRaw, static_cast<size_t>(pageSize));
+        return fail(std::string("install_hook: mprotect trampoline to RX failed: ") +
+                    std::strerror(savedErrno));
+    }
 
     // Патч цели: mprotect + memcpy + сброс кэша внутри writeRawBytes.
     if (!writeRawBytes(target, patch.data(), patchSize)) {
@@ -425,63 +436,31 @@ uintptr_t hookTrampoline(uintptr_t target) {
     return it == g_hooks.end() ? 0 : it->second.trampoline;
 }
 
-uintptr_t testStubAddress() {
-    return reinterpret_cast<uintptr_t>(&memhook_test_stub);
+uintptr_t demoTargetAddress() {
+    return reinterpret_cast<uintptr_t>(&memhook_demo_target);
 }
 
-uintptr_t testStubReplacementAddress() {
-    return reinterpret_cast<uintptr_t>(&memhook_test_stub_replacement);
-}
-
-const char* testStubPattern() {
-#if defined(__aarch64__)
-    return "1F 20 03 D5 1F 20 03 D5 1F 20 03 D5 1F 20 03 D5";  // nop x4
-#elif defined(__x86_64__)
-    return "90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90";  // nop x16
-#else
-    return "";
-#endif
+uintptr_t demoReplacementAddress() {
+    return reinterpret_cast<uintptr_t>(&memhook_demo_replacement);
 }
 
 }  // namespace memhook
 
-// ------------------------------------------------------------------ тестовая заглушка
+// ------------------------------------------------------------------ демонстрационная цель
 //
-// Намеренно naked: первые >=16 байт кода — NOP'ы (не PC-relative, копируются
-// в trampoline как есть), дальше сама логика. Обычная компиляторная функция
-// могла бы оказаться короче patchSize.
+// Обычная C++-функция (не naked-asm заглушка): volatile-буфер вынуждает
+// настоящий стековый пролог и код, который нельзя свернуть в add+ret.
+// x + 10 + 20 + 11 = x + 41 — тот же контракт, что был у демо.
 
-#if defined(__aarch64__)
-extern "C" __attribute__((visibility("default"), noinline, aligned(16), naked)) int
-memhook_test_stub(int) {
-    __asm__ volatile(
-        "nop\n"
-        "nop\n"
-        "nop\n"
-        "nop\n"
-        "add w0, w0, #41\n"
-        "ret\n"
-        ::: "memory");
+extern "C" __attribute__((visibility("default"), noinline, no_stack_protector)) int memhook_demo_target(int x) {
+    volatile int buf[4] = {x, 10, 20, 11};
+    int sum = 0;
+    for (int i = 0; i < 4; ++i) sum += buf[i];
+    return sum;
 }
-#elif defined(__x86_64__)
-extern "C" __attribute__((visibility("default"), noinline, aligned(16), naked)) int
-memhook_test_stub(int) {
-    __asm__ volatile(
-        "nop\n" "nop\n" "nop\n" "nop\n" "nop\n" "nop\n" "nop\n" "nop\n"
-        "nop\n" "nop\n" "nop\n" "nop\n" "nop\n" "nop\n" "nop\n" "nop\n"
-        "add $41, %%edi\n"
-        "mov %%edi, %%eax\n"  // результат — в eax, не в edi (аргументном)
-        "ret\n"
-        ::: "memory");
-}
-#else
-extern "C" __attribute__((visibility("default"), noinline)) int memhook_test_stub(int x) {
-    return x + 41;
-}
-#endif
 
-extern "C" __attribute__((visibility("default"))) int memhook_test_stub_replacement(int x) {
-    memhook::logInfo("memhook_test_stub_replacement(%d) -> %d (hooked)", x, x + 1000);
+extern "C" __attribute__((visibility("default"))) int memhook_demo_replacement(int x) {
+    memhook::logInfo("memhook_demo_replacement(%d) -> %d (hooked)", x, x + 1000);
     return x + 1000;
 }
 

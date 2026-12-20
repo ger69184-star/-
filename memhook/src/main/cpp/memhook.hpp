@@ -63,7 +63,8 @@ RangeInfo findRange(uintptr_t addr, size_t len);
 bool readMem(uintptr_t addr, uint8_t* out, size_t len);
 
 // Записать байты: при необходимости страницы временно переводятся в RW
-// (mprotect, с сохранением X), после записи права восстанавливаются и делается
+// (без X — одновременные RWX запрещены W^X-политикой Android 10+), после записи
+// права восстанавливаются, для исполняемых областей делается
 // __builtin___clear_cache(addr, addr+len).
 bool writeMem(uintptr_t addr, const uint8_t* data, size_t len);
 
@@ -110,17 +111,13 @@ bool removeHook(uintptr_t target);
 // Адрес trampoline (оригинальная функция, callable как обычная) или 0.
 uintptr_t hookTrampoline(uintptr_t target);
 
-// --- Тестовая заглушка (демонстрация хука на своей функции) -----------------
-
-// int memhook_test_stub(int x) { return x + 41; } — с >=16 байтами NOP-пролога,
-// чтобы хук (16 байт на arm64 / 13 на x86_64) целиком помещался в её код.
-uintptr_t testStubAddress();
-
-// int memhook_test_stub_replacement(int x) { return x + 1000; }
-uintptr_t testStubReplacementAddress();
-
-// Паттерн-сигнатура пролога заглушки для findPattern* (под текущую ABI).
-const char* testStubPattern();
+// --- Демонстрационная целевая функция ----------------------------------------
+// Обычная (не naked) функция memhook_demo_target(int): volatile-буфер на стеке,
+// сумма = x + 41. Её настоящий пролог (>= patchSize байт, без PC-relative
+// инструкций в начале) используется в демо для inline-хука; replacement
+// возвращает x + 1000. Никаких asm-заглушек: код цели — обычный C++.
+uintptr_t demoTargetAddress();
+uintptr_t demoReplacementAddress();
 
 }  // namespace memhook
 

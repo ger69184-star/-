@@ -35,8 +35,9 @@ print(string.format("maps: first=0x%X last=0x%X size=0x%X perm=%s path=%s",
 local base = host.module_base("liboverlaylua.so")
 print(string.format("module_base = 0x%X (совпадает с first: %s)", base, base == map.first))
 
--- Адрес: середина первой страницы модуля (ELF-заголовок, только чтение —
--- для записи обратно сработает автоматический mprotect в нативе).
+-- Адрес: вторая страница модуля (как правило, начало r-x сегмента с кодом).
+-- Байты ниже записываются ОБРАТНО те же самые, поэтому временный mprotect(RW)
+-- в нативе и восстановление прав проходят без последствий для кода.
 local addr = base + 0x1000
 
 -- 2) Прочитать 4 байта и вывести hex

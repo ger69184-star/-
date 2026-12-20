@@ -158,32 +158,32 @@ Java_com_example_overlaypanel_memhook_MemHook_nativeLastError(JNIEnv* env, jclas
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_example_overlaypanel_memhook_MemHook_nativeTestStubAddress(JNIEnv* /*env*/,
+Java_com_example_overlaypanel_memhook_MemHook_nativeDemoTargetAddress(JNIEnv* /*env*/,
                                                                     jclass /*clazz*/) {
-    return static_cast<jlong>(memhook::testStubAddress());
+    return static_cast<jlong>(memhook::demoTargetAddress());
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_example_overlaypanel_memhook_MemHook_nativeTestStubReplacementAddress(JNIEnv* /*env*/,
+Java_com_example_overlaypanel_memhook_MemHook_nativeDemoReplacementAddress(JNIEnv* /*env*/,
                                                                                jclass /*clazz*/) {
-    return static_cast<jlong>(memhook::testStubReplacementAddress());
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_example_overlaypanel_memhook_MemHook_nativeTestStubPattern(JNIEnv* env, jclass /*clazz*/) {
-    return toJavaString(env, memhook::testStubPattern());
+    return static_cast<jlong>(memhook::demoReplacementAddress());
 }
 
 JNIEXPORT jint JNICALL
-Java_com_example_overlaypanel_memhook_MemHook_nativeCallTestStub(JNIEnv* /*env*/, jclass /*clazz*/,
+Java_com_example_overlaypanel_memhook_MemHook_nativeCallIntFunction(JNIEnv* /*env*/, jclass /*clazz*/,
                                                                  jlong fnAddr, jint x) {
     if (fnAddr == 0) {
-        memhook::setError("call_test_stub: null function address");
+        memhook::setError("call_int_function: null function address");
+        return 0;
+    }
+    memhook::RangeInfo info = memhook::findRange(static_cast<uintptr_t>(fnAddr), 1);
+    if (!info.ok || !info.x) {
+        memhook::setError("call_int_function: address is not in an executable mapping");
         return 0;
     }
     using TestFn = int (*)(int);
     TestFn fn = reinterpret_cast<TestFn>(static_cast<uintptr_t>(fnAddr));
-    memhook::logInfo("call_test_stub fn=0x%" PRIxPTR " x=%d", static_cast<uintptr_t>(fnAddr), x);
+    memhook::logInfo("call_int_function fn=0x%" PRIxPTR " x=%d", static_cast<uintptr_t>(fnAddr), x);
     return fn(x);
 }
 

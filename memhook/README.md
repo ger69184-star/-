@@ -14,7 +14,7 @@ Native-агент на C++ над собственным процессом пр
 | `memhook/src/main/cpp/CMakeLists.txt` | `libmemhook.so` из `memory_ops.cpp` + `inline_hook.cpp` + `jni_bridge.cpp`, линк с `log` |
 | `memhook/src/main/cpp/memhook.hpp` | Публичный API: C++ (`memhook::`) и C (`find_pattern`, `read_mem`, ...) |
 | `memhook/src/main/cpp/memory_ops.cpp` | maps-парсер, `readMem/writeMem` (mprotect→memcpy→restore→`__builtin___clear_cache`), поиск сигнатур, C API |
-| `memhook/src/main/cpp/inline_hook.cpp` | Inline-хуки (arm64/x86_64), trampoline, тестовая заглушка |
+| `memhook/src/main/cpp/inline_hook.cpp` | Inline-хуки (arm64/x86_64), trampoline, демонстрационная целевая функция |
 | `memhook/src/main/cpp/jni_bridge.cpp` | JNI к `MemHook.java` |
 | `memhook/src/main/java/com/example/overlaypanel/memhook/MemHook.java` | Java-обёртка: `findPattern/readMem/writeMem/installHook/removeHook/...`, логирование |
 | `app/src/main/java/com/example/overlaypanel/MemHookDemo.kt` | Пример вызова из Kotlin + тестовый сценарий (кнопка на главном экране приложения) |
@@ -46,11 +46,11 @@ memhook::removeHook(target);                 // remove_hook(...): байты в�
 ```kotlin
 import com.example.overlaypanel.memhook.MemHook
 
-val addr = MemHook.findPattern("libmemhook.so", MemHook.testStubPattern(), 0)
+val addr = MemHook.findPattern("libmemhook.so", MemHook.demoTargetAddress() /* адрес — нативно, паттерн не нужен */, 0)
 val prologue = MemHook.readMem(addr, 16)              // ByteArray, IllegalStateException при ошибке адреса
 val ok = MemHook.writeMem(addr, prologue)             // mprotect + memcpy + clear_cache
 val hooked = MemHook.installHook(stub, replacement)   // false + MemHook.lastError() при отказе
-val original: (Int) -> Int = { x -> MemHook.callTestStub(MemHook.hookTrampoline(stub), x) }
+val original: (Int) -> Int = { x -> MemHook.callIntFunction(MemHook.hookTrampoline(stub), x) }
 MemHook.removeHook(stub)
 ```
 
@@ -82,8 +82,8 @@ replacement: вызывается вместо оригинала; оригин�
 В `libmemhook.so` скомпилирована своя заглушка (naked, с NOP-прологом ≥16 байт):
 
 ```cpp
-int memhook_test_stub(int x) { return x + 41; }                  // оригинал
-int memhook_test_stub_replacement(int x) { return x + 1000; }    // replacement хука
+int memhook_demo_target(int x) { return x + 41; }  // обычный C++, volatile-буфер                  // оригинал
+int memhook_demo_replacement(int x) { return x + 1000; }    // replacement хука
 ```
 
 `MemHookDemo.kt` (кнопка «MemHook: тест inline-хука») выполняет:

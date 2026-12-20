@@ -92,7 +92,7 @@ public class MainActivity extends AppCompatActivity {
                 result = LuaRuntime.RunResult.failure("unexpected: " + e);
             }
             final LuaRuntime.RunResult r = result;
-            runOnUiThread(() -> {
+            runOnUiThreadSafe(() -> {
                 btnLuaDemo.setEnabled(true);
                 if (r.success) {
                     statusText.setText("Lua: example.lua выполнен успешно (см. logcat)");
@@ -128,7 +128,7 @@ public class MainActivity extends AppCompatActivity {
                 Log.e("MemHookDemo", report, t);
             }
             final String r = report;
-            runOnUiThread(() -> {
+            runOnUiThreadSafe(() -> {
                 btnMemhookDemo.setEnabled(true);
                 boolean passed = r.contains("MEMHOOK DEMO: PASS");
                 statusText.setText(passed
@@ -188,6 +188,18 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         actuallyStartService();
+    }
+
+    /**
+     * runOnUiThread с проверкой жизненного цикла: фоновый поток мог завершить
+     * работу уже после onDestroy — трогать View тогда нельзя.
+     */
+    private void runOnUiThreadSafe(Runnable action) {
+        if (isFinishing() || isDestroyed()) return;
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            action.run();
+        });
     }
 
     @Override

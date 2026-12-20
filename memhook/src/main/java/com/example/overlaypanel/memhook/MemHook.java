@@ -146,30 +146,25 @@ public final class MemHook {
         return error != null ? error : "";
     }
 
-    // --- Тестовая заглушка (демонстрация сценария из ТЗ) ------------------------------
+    // --- Демонстрационная целевая функция ---------------------------------------------
 
-    /** Адрес своей функции-заглушки {@code memhook_test_stub(int)} в libmemhook.so. */
-    public static long testStubAddress() {
-        return nativeTestStubAddress();
+    /** Адрес обычной C++-функции {@code memhook_demo_target(int)} (x + 41) в libmemhook.so. */
+    public static long demoTargetAddress() {
+        return nativeDemoTargetAddress();
     }
 
-    /** Адрес replacement: {@code memhook_test_stub_replacement(int)} (x + 1000). */
-    public static long testStubReplacementAddress() {
-        return nativeTestStubReplacementAddress();
-    }
-
-    /** Сигнатура пролога заглушки для {@link #findPattern} под текущую ABI. */
-    public static String testStubPattern() {
-        return nativeTestStubPattern();
+    /** Адрес replacement: {@code memhook_demo_replacement(int)} (x + 1000). */
+    public static long demoReplacementAddress() {
+        return nativeDemoReplacementAddress();
     }
 
     /**
-     * Вызвать функцию-заглушку (или trampoline/оригинал) по адресу как
-     * {@code int fn(int)}. Нужен, чтобы Java/Kotlin-код мог выполнить
-     * перехваченную нативную функцию без ручного JNI на каждый адрес.
+     * Вызвать нативную функцию по адресу как {@code int fn(int)}: саму цель,
+     * replacement или trampoline с оригиналом. Нужен, чтобы Java/Kotlin-код
+     * мог выполнить перехваченную функцию без ручного JNI на каждый адрес.
      */
-    public static int callTestStub(long functionAddress, int x) {
-        return nativeCallTestStub(functionAddress, x);
+    public static int callIntFunction(long functionAddress, int x) {
+        return nativeCallIntFunction(functionAddress, x);
     }
 
     // --- JNI (реализации: jni_bridge.cpp, имена обязаны совпадать) ---------------------
@@ -194,11 +189,9 @@ public final class MemHook {
 
     private static native String nativeLastError();
 
-    private static native long nativeTestStubAddress();
+    private static native long nativeDemoTargetAddress();
 
-    private static native long nativeTestStubReplacementAddress();
+    private static native long nativeDemoReplacementAddress();
 
-    private static native String nativeTestStubPattern();
-
-    private static native int nativeCallTestStub(long functionAddress, int x);
+    private static native int nativeCallIntFunction(long functionAddress, int x);
 }

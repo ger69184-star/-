@@ -549,8 +549,15 @@ public class OverlayService extends Service {
                             dragging = true;
                         }
                         if (dragging) {
-                            bubbleParams.x = clamp(startX + Math.round(dx), 0, maxXForPanel());
-                            bubbleParams.y = clamp(startY + Math.round(dy), 0, maxYForPanel());
+                            // Клампим по размеру КРУЖКА (60dp), а не панели:
+                            // иначе кружок уезжал на 60dp за правый/нижний край экрана.
+                            int size = dp(60);
+                            int maxX = Math.max(0,
+                                    getResources().getDisplayMetrics().widthPixels - size);
+                            int maxY = Math.max(0,
+                                    getResources().getDisplayMetrics().heightPixels - size);
+                            bubbleParams.x = clamp(startX + Math.round(dx), 0, maxX);
+                            bubbleParams.y = clamp(startY + Math.round(dy), 0, maxY);
                             windowManager.updateViewLayout(bubble, bubbleParams);
                         }
                         return true;

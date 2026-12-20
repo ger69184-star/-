@@ -4,7 +4,7 @@
 //   host.read_u8/u16/u32/u64(addr)  host.read_i8/i16/i32/i64(addr)
 //   host.read_f32/f64(addr)         host.read_bytes(addr, n) -> string
 //   host.write_u8/.../write_u64(addr, value)
-//   host.write_i32(addr, value)     host.write_f32/f64(addr, value)
+//   host.write_i8/i16/i32/i64(addr, value)  host.write_f32/f64(addr, value)
 //   host.write_bytes(addr, string)  host.patch(addr, string)
 //   host.patch_hex(addr, "DE AD BE EF")
 //   host.call(addr, {int args}, {double args}) -> ret_x0, ret_d0   (arm64-v8a, x86_64)
@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdarg>
 #include <chrono>
 #include <cinttypes>
 #include <cstddef>
@@ -66,6 +67,7 @@ struct Runtime {
     size_t memUsedBytes = 0;
     std::chrono::steady_clock::time_point deadline{};
     bool hasDeadline = false;
+    bool running = false;  // lua_State уже исполняет чанк (запрет реэнтрабельности)
 };
 
 // Lua allocator: osize при ptr==NULL — не размер (тип объекта), поэтому
@@ -97,17 +99,60 @@ Runtime* getRuntime(lua_State* L) {
     return *static_cast<Runtime**>(lua_getextraspace(L));
 }
 
+// luaL_error форматирует через lua_pushfstring, которая знает только
+// %s/%c/%d/%I/%f/%p/%U: %lld и %lx (PRIxPTR) там падают в "invalid option".
+// Для printf-форматов собираем сообщение snprintf'ом и бросаем через %s.
+[[noreturn]] void luaThrow(lua_State* L, const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    luaL_error(L, "%s", buf);
+    std::abort();  // недостижимо (luaL_error делает longjmp); закрывает noreturn-контракт
+}
+
 // Хук по счётчику инструкций: прерывает бесконечные циклы по wall-clock.
 void instructionHook(lua_State* L, lua_Debug* /*ar*/) {
     Runtime* rt = getRuntime(L);
     if (rt != nullptr && rt->hasDeadline &&
         std::chrono::steady_clock::now() > rt->deadline) {
-        luaL_error(L, "script timeout: exceeded %lld ms limit",
-                   static_cast<long long>(rt->timeoutMs));
+        luaThrow(L, "script timeout: exceeded %lld ms limit",
+                 static_cast<long long>(rt->timeoutMs));
     }
 }
 
 // ------------------------------------------------------------------ Лог
+
+std::string sanitizeForJavaString(const std::string& in) {
+    // NewStringUTF ждёт modified UTF-8: сырой 0x00 и 4-байтовые последовательности
+    // там невалидны (поведение JVM не определено). Для лога заменяем всё сомнительное на '?'.
+    std::string out;
+    out.reserve(in.size());
+    size_t i = 0;
+    while (i < in.size()) {
+        unsigned char c = static_cast<unsigned char>(in[i]);
+        if (c < 0x80) {
+            out.push_back(c == 0 ? '?' : static_cast<char>(c));
+            ++i;
+            continue;
+        }
+        int need = (c >= 0xC2 && c <= 0xDF) ? 1 : (c >= 0xE0 && c <= 0xEF) ? 2 : -1;
+        bool ok = need > 0 && (i + static_cast<size_t>(need) < in.size());
+        for (int k = 1; ok && k <= need; ++k) {
+            unsigned char cc = static_cast<unsigned char>(in[i + static_cast<size_t>(k)]);
+            if ((cc & 0xC0) != 0x80) ok = false;
+        }
+        if (ok) {
+            out.append(in, i, static_cast<size_t>(need) + 1);
+            i += static_cast<size_t>(need) + 1;
+        } else {
+            out.push_back('?');
+            ++i;
+        }
+    }
+    return out;
+}
 
 void emitLog(Runtime* rt, const std::string& line) {
     if (rt != nullptr && rt->logCallback != nullptr && rt->vm != nullptr) {
@@ -119,7 +164,7 @@ void emitLog(Runtime* rt, const std::string& line) {
             }
         }
         if (env != nullptr) {
-            jstring js = env->NewStringUTF(line.c_str());
+            jstring js = env->NewStringUTF(sanitizeForJavaString(line).c_str());
             if (js != nullptr) {
                 env->CallVoidMethod(rt->logCallback, rt->logMethod, js);
                 env->DeleteLocalRef(js);
@@ -129,7 +174,7 @@ void emitLog(Runtime* rt, const std::string& line) {
         if (attached) rt->vm->DetachCurrentThread();
         return;
     }
-    __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s", line.c_str());
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s", sanitizeForJavaString(line).c_str());
 }
 
 int luaPrint(lua_State* L) {
@@ -247,10 +292,10 @@ RangeInfo requireMapped(lua_State* L, uintptr_t addr, size_t len, const char* wh
     if (len == 0) luaL_error(L, "%s: size is 0", what);
     RangeInfo info = findRange(addr, len);
     if (!info.ok) {
-        luaL_error(L,
-                   "%s: range 0x%" PRIxPTR "..0x%" PRIxPTR
-                   " is not inside a single /proc/self/maps mapping",
-                   what, addr, addr + static_cast<uintptr_t>(len));
+        luaThrow(L,
+                 "%s: range 0x%" PRIxPTR "..0x%" PRIxPTR
+                 " is not inside a single /proc/self/maps mapping",
+                 what, addr, addr + static_cast<uintptr_t>(len));
     }
     return info;
 }
@@ -261,19 +306,20 @@ RangeInfo requireRange(lua_State* L, uintptr_t addr, size_t len, char need,
     char perm[5];
     permString(info, perm);
     if (need == 'r' && !info.r) {
-        luaL_error(L, "%s: range 0x%" PRIxPTR "..0x%" PRIxPTR " is not readable (perms %s)",
-                   what, addr, addr + static_cast<uintptr_t>(len), perm);
+        luaThrow(L, "%s: range 0x%" PRIxPTR "..0x%" PRIxPTR " is not readable (perms %s)",
+                 what, addr, addr + static_cast<uintptr_t>(len), perm);
     }
     if (need == 'x' && !info.x) {
-        luaL_error(L, "%s: address 0x%" PRIxPTR " is not executable (perms %s)",
-                   what, addr, perm);
+        luaThrow(L, "%s: address 0x%" PRIxPTR " is not executable (perms %s)",
+                 what, addr, perm);
     }
     return info;
 }
 
-// Если область недоступна на запись — временно mprotect(RW[+X]), после
-// записи восстанавливаем исходные права. Никаких Lua-вызовов между
-// созданием guard и записью нет, longjmp деструктор не пропускает.
+// Если область недоступна на запись — временно mprotect(RW) (без X: RWX
+// запрещён W^X-политикой Android 10+ при targetSdk>=29), после записи —
+// clear_cache для исполняемых областей и восстановление исходных прав.
+// Никаких Lua-вызовов между созданием guard и записью нет.
 class WriteGuard {
 public:
     WriteGuard(lua_State* L, uintptr_t addr, size_t len, const RangeInfo& info) {
@@ -285,17 +331,22 @@ public:
         uintptr_t end = (addr + len + mask) & ~mask;
         length_ = static_cast<size_t>(end - start_);
         savedProt_ = info.prot;
-        int want = PROT_READ | PROT_WRITE | (info.x ? PROT_EXEC : 0);
+        int want = PROT_READ | PROT_WRITE;  // без PROT_EXEC — см. комментарий класса
         if (::mprotect(reinterpret_cast<void*>(start_), length_, want) != 0) {
-            luaL_error(L,
-                       "write to 0x%" PRIxPTR ": mapping is not writable and "
-                       "mprotect(RW) failed: %s",
-                       addr, std::strerror(errno));
+            luaThrow(L,
+                     "write to 0x%" PRIxPTR ": mapping is not writable and "
+                     "mprotect(RW) failed: %s",
+                     addr, std::strerror(errno));
         }
         active_ = true;
     }
     ~WriteGuard() {
-        if (active_) ::mprotect(reinterpret_cast<void*>(start_), length_, savedProt_);
+        if (!active_) return;
+        if ((savedProt_ & PROT_EXEC) != 0) {
+            __builtin___clear_cache(reinterpret_cast<char*>(start_),
+                                    reinterpret_cast<char*>(start_ + length_));
+        }
+        ::mprotect(reinterpret_cast<void*>(start_), length_, savedProt_);
     }
     WriteGuard(const WriteGuard&) = delete;
     WriteGuard& operator=(const WriteGuard&) = delete;
@@ -358,6 +409,8 @@ DEF_WRITE_INT(writeU8, uint8_t)
 DEF_WRITE_INT(writeU16, uint16_t)
 DEF_WRITE_INT(writeU32, uint32_t)
 DEF_WRITE_INT(writeU64, uint64_t)
+DEF_WRITE_INT(writeI8, int8_t)
+DEF_WRITE_INT(writeI16, int16_t)
 DEF_WRITE_INT(writeI32, int32_t)
 DEF_WRITE_INT(writeI64, int64_t)
 
@@ -395,8 +448,8 @@ int writeF64(lua_State* L) {
 int readBytes(lua_State* L) {
     uintptr_t addr = argAddress(L, 1);
     lua_Integer n = luaL_checkinteger(L, 2);
-    if (n < 0 || n > (16 << 20)) luaL_error(L, "read_bytes: size %lld out of range [0, 16MB]",
-                                           static_cast<long long>(n));
+    if (n < 0 || n > (16 << 20)) luaThrow(L, "read_bytes: size %lld out of range [0, 16MB]",
+                                         static_cast<long long>(n));
     if (n == 0) {
         lua_pushstring(L, "");
         return 1;
@@ -434,6 +487,13 @@ int patchHex(lua_State* L) {
     }
     size_t len = nibbles / 2;
     if (len > (1u << 20)) luaL_error(L, "patch_hex: too large (max 1MB)");
+    // Диапазон валидируем ДО аллокаций: luaL_error делается longjmp'ом и
+    // пропустит и free ниже, и деструкторы C++ — malloc'нутый буфер утёк бы.
+    RangeInfo info = findRange(addr, len);
+    if (!info.ok) {
+        luaThrow(L, "patch_hex: range 0x%" PRIxPTR "..0x%" PRIxPTR " is not mapped",
+                 addr, addr + static_cast<uintptr_t>(len));
+    }
     unsigned char* buf = static_cast<unsigned char*>(std::malloc(len));
     if (buf == nullptr) return luaL_error(L, "patch_hex: out of memory");
     // Проход 2: упаковка нибблов.
@@ -454,17 +514,36 @@ int patchHex(lua_State* L) {
             high = -1;
         }
     }
-    RangeInfo info = findRange(addr, len);
-    if (!info.ok) {
-        std::free(buf);
-        luaL_error(L, "patch_hex: range 0x%" PRIxPTR "..0x%" PRIxPTR " is not mapped",
-                   addr, addr + static_cast<uintptr_t>(len));
+    // Ручной mprotect/memcpy БЕЗ luaL_error между malloc и free: каждая ветка
+    // ошибки освобождает buf явно (longjmp деструкторы не вызывает — WriteGuard
+    // там утекал бы). Только RW без X (W^X, см. WriteGuard); icache — после записи.
+    bool protChanged = false;
+    uintptr_t pageStart = addr;
+    size_t pageLen = len;
+    if (!info.w) {
+        long page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0) page = 4096;
+        uintptr_t mask = static_cast<uintptr_t>(page - 1);
+        uintptr_t pageEnd = (addr + len + mask) & ~mask;
+        pageStart = addr & ~mask;
+        pageLen = static_cast<size_t>(pageEnd - pageStart);
+        if (::mprotect(reinterpret_cast<void*>(pageStart), pageLen,
+                       PROT_READ | PROT_WRITE) != 0) {
+            int savedErrno = errno;
+            std::free(buf);
+            luaL_error(L, "patch_hex: mprotect(RW) failed: %s", std::strerror(savedErrno));
+        }
+        protChanged = true;
     }
-    {
-        WriteGuard guard(L, addr, len, info);
-        std::memcpy(reinterpret_cast<void*>(addr), buf, len);
-    }
+    std::memcpy(reinterpret_cast<void*>(addr), buf, len);
     std::free(buf);
+    if (protChanged) {
+        if (info.x) {
+            __builtin___clear_cache(reinterpret_cast<char*>(addr),
+                                    reinterpret_cast<char*>(addr + len));
+        }
+        ::mprotect(reinterpret_cast<void*>(pageStart), pageLen, info.prot);
+    }
     return 0;
 }
 
@@ -651,6 +730,9 @@ void pushMapEntry(lua_State* L, const MapEntry& m) {
 }
 
 int hostMaps(lua_State* L) {
+    // При ErrMem посреди pushMapEntry luaL_error (longjmp) пропустит деструктор
+    // vector и утёкшие std::string путей останутся до конца процесса. Цена
+    // платится только под жёстким лимитом памяти — для диагностики приемлемо.
     std::vector<MapEntry> maps;
     if (!readMaps(maps)) luaL_error(L, "cannot read /proc/self/maps");
     lua_newtable(L);
@@ -718,7 +800,8 @@ const luaL_Reg kHostFuncs[] = {
     {"read_i8", readI8}, {"read_i16", readI16}, {"read_i32", readI32}, {"read_i64", readI64},
     {"read_f32", readF32}, {"read_f64", readF64}, {"read_bytes", readBytes},
     {"write_u8", writeU8}, {"write_u16", writeU16}, {"write_u32", writeU32},
-    {"write_u64", writeU64}, {"write_i32", writeI32}, {"write_i64", writeI64},
+    {"write_u64", writeU64}, {"write_i8", writeI8}, {"write_i16", writeI16},
+    {"write_i32", writeI32}, {"write_i64", writeI64},
     {"write_f32", writeF32}, {"write_f64", writeF64},
     {"write_bytes", writeBytes}, {"patch", writeBytes}, {"patch_hex", patchHex},
     {"call", hostCall}, {"call_i", hostCallI},
@@ -761,12 +844,8 @@ bool initSandbox(Runtime* rt) {
     lua_getfield(L, LUA_REGISTRYINDEX, "__overlay_print");
     lua_setglobal(L, "print");
 
-    // Таблица host (+ алиас mem на ту же таблицу).
-    lua_newtable(L);
-    luaL_setfuncs(L, kHostFuncs, 0);
-    lua_setfield(L, LUA_REGISTRYINDEX, "__overlay_host");
-    lua_getfield(L, LUA_REGISTRYINDEX, "__overlay_host");
-    lua_setfield(L, LUA_REGISTRYINDEX, "__overlay_mem");
+    // Таблица host НЕ кладётся в registry: runLoadedChunk создаёт свежую
+    // на каждый запуск (скрипт не должен портить её для следующих запусков).
     return true;
 }
 
@@ -782,22 +861,81 @@ int luaMsgHandler(lua_State* L) {
     return 1;
 }
 
+// Копирует поля таблицы-источника (вершина стека) в env (абсолютный индекс);
+// исходная таблица снимается со стека. lua_next видит только присутствующие
+// поля — вырезанные nil'ы (dofile/load/...) в копию не попадут.
+void copyTableFieldsTo(lua_State* L, int envAbs) {
+    lua_pushnil(L);
+    while (lua_next(L, -2) != 0) {
+        // стек: [..., src, key, value]; ключ остаётся для следующего lua_next.
+        lua_pushvalue(L, -2);  // копия ключа   [..., key, value, key']
+        lua_pushvalue(L, -2);  // копия значения [..., key, value, key', value']
+        lua_settable(L, envAbs);  // снимает value' и key'
+        lua_pop(L, 1);            // value
+    }
+    lua_pop(L, 1);  // src (lua_next при возврате 0 уже снял ключ)
+}
+
+// Заменяет таблицу на вершине стека её мелкой копией. Размер стека не меняется.
+void replaceTopWithCopy(lua_State* L) {
+    const int srcAbs = lua_gettop(L);  // таблица-источник
+    lua_newtable(L);
+    const int copyAbs = srcAbs + 1;
+    lua_pushnil(L);
+    while (lua_next(L, srcAbs) != 0) {
+        // [..., src, copy, key, value]; ключ остаётся для следующего lua_next.
+        lua_pushvalue(L, -2);  // копия ключа
+        lua_pushvalue(L, -2);  // копия значения
+        lua_settable(L, copyAbs);
+        lua_pop(L, 1);  // value
+    }
+    lua_remove(L, srcAbs);  // [..., copy]
+}
+
 // На стеке входа: [msgh, chunk]. Оборачивает chunk в свежую песочную _ENV,
 // ставит хук-лимит времени и исполняет. Пустая строка = успех.
 std::string runLoadedChunk(Runtime* rt) {
     lua_State* L = rt->L;
 
+    // Реэнтрабельность (Java-колбэк лога дёрнул run* на том же потоке во время
+    // выполнения скрипта) убьёт lua_State: второй запуск на одном состоянии
+    // недопустим, возвращаем ошибку вместо краша.
+    if (rt->running) {
+        lua_settop(L, 0);
+        return "error: nested Lua run (reentrant call while a script is running)";
+    }
+    rt->running = true;
+    struct RunningReset {
+        Runtime* rt;
+        ~RunningReset() { rt->running = false; }
+    } runningReset{rt};
+
+    // Свежий env на каждый запуск: мелкие копии _G и библиотек + новые таблицы
+    // host/mem. Писать скрипт может только в свои копии: table.insert=nil или
+    // _G.pairs=nil убьют лишь этот запуск, а не интерпретатор и следующие скрипты.
     lua_newtable(L);  // env
-    lua_newtable(L);  // metatable env
+    const int envAbs = lua_gettop(L);
+
     lua_getglobal(L, "_G");
-    lua_setfield(L, -2, "__index");
-    lua_setmetatable(L, -2);
-    lua_getfield(L, LUA_REGISTRYINDEX, "__overlay_host");
-    lua_setfield(L, -2, "host");
-    lua_getfield(L, LUA_REGISTRYINDEX, "__overlay_mem");
-    lua_setfield(L, -2, "mem");
+    copyTableFieldsTo(L, envAbs);
+
+    const char* libNames[] = {"table", "string", "math", "utf8"};
+    for (const char* name : libNames) {
+        lua_getglobal(L, name);
+        replaceTopWithCopy(L);
+        lua_setfield(L, envAbs, name);
+    }
+
+    lua_newtable(L);  // host (mem — та же таблица)
+    luaL_setfuncs(L, kHostFuncs, 0);
+    lua_pushvalue(L, -1);
+    lua_setfield(L, envAbs, "host");
+    lua_setfield(L, envAbs, "mem");
+
+    lua_pushvalue(L, envAbs);
+    lua_setfield(L, envAbs, "_G");  // _G скрипта — его собственный env, не настоящий
     lua_getfield(L, LUA_REGISTRYINDEX, "__overlay_print");
-    lua_setfield(L, -2, "print");
+    lua_setfield(L, envAbs, "print");
     // Стек: [msgh, chunk, env]
     if (lua_setupvalue(L, -2, 1) == nullptr) {  // pops env в _ENV чанка
         lua_settop(L, 0);

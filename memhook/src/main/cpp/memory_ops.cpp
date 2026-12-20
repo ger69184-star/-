@@ -55,8 +55,9 @@ bool setErrorf(const char* fmt, ...) {
 // Временно сделать страницы диапазона записываемыми, вернуть исходные права
 // в *savedProt (0 — ничего менять не пришлось, диапазон и так writable).
 bool makeWritable(uintptr_t addr, size_t len, const RangeInfo& info, int* savedProt,
-                  uintptr_t* pageStart, size_t* pageLen) {
-    *savedProt = 0;
+                  uintptr_t* pageStart, size_t* pageLen, bool* applied) {
+    *savedProt = info.prot;
+    *applied = false;
     *pageStart = addr;
     *pageLen = len;
     if (info.w) return true;
@@ -66,22 +67,26 @@ bool makeWritable(uintptr_t addr, size_t len, const RangeInfo& info, int* savedP
     uintptr_t mask = static_cast<uintptr_t>(page - 1);
     uintptr_t start = addr & ~mask;
     uintptr_t end = (addr + len + mask) & ~mask;
-    int want = PROT_READ | PROT_WRITE | (info.x ? PROT_EXEC : 0);
+    // Только RW без X: одновременные RWX запрещены W^X-политикой Android 10+
+    // (targetSdk >= 29), а на время memcpy исполняемость странице не нужна —
+    // icache сбрасывается вызывающим после записи (см. writeRawBytes).
+    const int want = PROT_READ | PROT_WRITE;
     if (::mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), want) != 0) {
         return setErrorf("mprotect(RW) for %s failed: %s", formatAddrRange(addr, len).c_str(),
                          std::strerror(errno));
     }
-    *savedProt = info.prot;
+    *applied = true;
     *pageStart = start;
     *pageLen = static_cast<size_t>(end - start);
-    logInfo("mprotect -> RW(protected as %s) pages 0x%" PRIxPTR "..0x%" PRIxPTR
-            " (was prot=0x%x)",
-            info.x ? "RWX" : "RW", start, start + static_cast<uintptr_t>(*pageLen), info.prot);
+    logInfo("mprotect -> RW pages 0x%" PRIxPTR "..0x%" PRIxPTR " (was prot=0x%x)",
+            start, start + static_cast<uintptr_t>(*pageLen), info.prot);
     return true;
 }
 
-void restoreProt(uintptr_t pageStart, size_t pageLen, int savedProt) {
-    if (savedProt != 0) {
+void restoreProt(uintptr_t pageStart, size_t pageLen, int savedProt, bool applied) {
+    // applied отдельным флагом: prot==0 (---p) — легальное исходное право,
+    // его тоже надо восстанавливать (раньше sentinel 0 его пропускал).
+    if (applied) {
         ::mprotect(reinterpret_cast<void*>(pageStart), pageLen, savedProt);
     }
 }
@@ -200,17 +205,22 @@ bool writeRawBytes(uintptr_t addr, const uint8_t* data, size_t len) {
         return setErrorf("write_mem: %s is not mapped", formatAddrRange(addr, len).c_str());
     }
     int savedProt = 0;
+    bool protApplied = false;
     uintptr_t pageStart = addr;
     size_t pageLen = len;
-    if (!makeWritable(addr, len, info, &savedProt, &pageStart, &pageLen)) return false;
+    if (!makeWritable(addr, len, info, &savedProt, &pageStart, &pageLen, &protApplied)) {
+        return false;
+    }
 
     std::memcpy(reinterpret_cast<void*>(addr), data, len);
-    restoreProt(pageStart, pageLen, savedProt);
     // Сброс кэша инструкций: без него i-cache мог бы исполнить старый код.
-    __builtin___clear_cache(reinterpret_cast<char*>(addr),
-                            reinterpret_cast<char*>(addr + len));
-    logInfo("write_mem addr=0x%" PRIxPTR " len=%zu (mprotect %s, icache flushed)",
-            addr, len, savedProt != 0 ? "applied+restored" : "not needed (already writable)");
+    if ((savedProt & PROT_EXEC) != 0) {
+        __builtin___clear_cache(reinterpret_cast<char*>(addr),
+                                reinterpret_cast<char*>(addr + len));
+    }
+    restoreProt(pageStart, pageLen, savedProt, protApplied);
+    logInfo("write_mem addr=0x%" PRIxPTR " len=%zu (mprotect %s)",
+            addr, len, protApplied ? "applied+restored" : "not needed (already writable)");
     return true;
 }
 
@@ -242,7 +252,7 @@ bool parsePattern(const char* text, Pattern& out, std::string& error) {
             continue;
         }
         if (token.size() != 2) {
-            error = "bad pattern token '" + token + "' (expected two hex digits or ??)";
+            error = "bad pattern token '" + token + "' (expected two hex digits or ? wildcard)";
             return false;
         }
         auto hexVal = [](char c) -> int {
