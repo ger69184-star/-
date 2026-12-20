@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Overlay Panel</string>
+    <string name="notification_channel_name">Плавающая панель</string>
+    <string name="notification_channel_desc">Уведомление о работающей поверх приложений панели</string>
+    <string name="notification_title">Плавающая панель активна</string>
+    <string name="notification_text">Нажмите, чтобы открыть настройки</string>
+    <string name="notification_stop">Стоп</string>
+</resources>

@@ -1,1 +1,78 @@
-# -
+# Overlay Panel — плавающая оверлей-панель (Android)
+
+Android-приложение: плавающая панель поверх других приложений
+(`SYSTEM_ALERT_WINDOW`, `TYPE_APPLICATION_OVERLAY`), удерживаемая
+foreground-service с постоянным уведомлением.
+
+- **minSdk 29 (Android 10)**, **targetSdk / compileSdk 34**
+- Язык: Java 17, без Kotlin; зависимости: AndroidX AppCompat, Material, Core
+
+## Что умеет панель
+
+- Заголовок, два текстовых поля, две кнопки действий и строка статуса
+- **Drag за заголовок** — панель перетаскивается пальцем
+- **Resize за угол ◢** в правом нижнем углу (мин. 260×320 dp)
+- **Сворачивание кнопкой «—» в плавающий кружок**: кружок можно
+  перетаскивать, тап по нему разворачивает панель обратно
+- Кнопка «✕» закрывает панель и останавливает сервис
+- **Настройки в самой панели**: тема (тёмная / светлая / синяя),
+  прозрачность (30–100%), размер шрифта (12–24 sp) — применяются мгновенно
+- **Всё сохраняется** в SharedPreferences: позиция и размер панели,
+  позиция кружка, тема, прозрачность, шрифт и тексты полей
+- Foreground-service с уведомлением (Android 14+: тип
+  `specialUse` + `FOREGROUND_SERVICE_SPECIAL_USE`)
+
+## Структура проекта
+
+```
+app/src/main/
+├── AndroidManifest.xml                  Разрешения, активити, сервис (specialUse)
+├── java/com/example/overlaypanel/
+│   ├── MainActivity.java                Разрешение overlay, старт/стоп сервиса
+│   ├── OverlayService.java              FGS, окно панели/кружка, drag/resize, темы
+│   └── OverlayPrefs.java                SharedPreferences: позиция + настройки
+└── res/
+    ├── layout/
+    │   ├── activity_main.xml            Главный экран
+    │   ├── overlay_panel.xml            Плавающая панель
+    │   └── overlay_bubble.xml           Свёрнутое состояние (кружок)
+    ├── drawable/                        Фоны панели/полей/кнопок/кружка, иконки
+    ├── mipmap-anydpi-v26/               Adaptive-иконка приложения
+    └── values/                          strings, colors, Material3-тема
+build.gradle.kts / settings.gradle.kts / gradle.properties
+gradle/wrapper/gradle-wrapper.properties  (Gradle 8.4 + AGP 8.3.2)
+```
+
+> Файл `FunPay.Tools.Android.1.4.6.zip` в корне репозитория к этому
+> проекту не относится — он остался от исходного коммита.
+
+## Сборка
+
+Нужно: JDK 17 и Android SDK (platform 34, build-tools 34).
+В песочнице, где писался проект, JDK/Android SDK недоступны, поэтому
+APK здесь не собирался — проект собирается стандартным способом:
+
+### Android Studio
+1. Открыть корень проекта (`/` этого репозитория) как проект.
+2. Дождаться синхронизации Gradle (Android Studio сгенерирует
+   `gradlew`/`gradle-wrapper.jar`, если их нет).
+3. **Build → Build APK(s)** или ▶ Run на устройстве/эмуляторе API 29+.
+
+### Командная строка
+```bash
+# если wrapper отсутствует в проекте (есть только gradle-wrapper.properties):
+gradle wrapper --gradle-version 8.4 --distribution-type bin
+
+./gradlew assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Использование
+
+1. Запустить приложение → кнопка **«1. Разрешить показ поверх приложений»**
+   (откроется системный экран `SYSTEM_ALERT_WINDOW`), вернуться назад.
+2. Кнопка **«2. Запустить панель»** — на Android 13+ также запросится
+   разрешение на уведомления для FGS.
+3. Панель висит поверх всех приложений и сворачивается в кружок кнопкой «—».
+
