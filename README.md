@@ -97,3 +97,22 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   example.lua» на главном экране
 - Полное описание API, песочницы и файлов модуля: [`lua-runtime/README.md`](lua-runtime/README.md)
 
+
+---
+
+## MemHook-модуль (`memhook/`)
+
+Native-агент патчинга памяти своего процесса (C++/NDK, `:memhook`):
+
+- `read_mem`/`write_mem`: запись через `mprotect` нужных страниц с восстановлением
+  прав и сбросом кэша инструкций (`__builtin___clear_cache`)
+- `find_pattern` (сигнатуры вида `"48 8B ?? C3"`): поиск в памяти модуля и во всех
+  читаемых областях из `/proc/self/maps`
+- Inline-хуки (`install_hook`/`remove_hook`, arm64-v8a/x86_64): пролог сохраняется
+  в trampoline, оригинал доступен через него же, снятие хука восстанавливает байты
+- Логирование всех операций в logcat (тег `MemHook`); ошибки — `lastError()`, не краш
+- Тестовый сценарий из Kotlin (`MemHookDemo.kt`, кнопка «MemHook: тест inline-хука»):
+  перехват своей заглушки `x+41` → `x+1000`, оригинал через trampoline, восстановление
+
+Полное описание API и ограничений: [`memhook/README.md`](memhook/README.md)
+

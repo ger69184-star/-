@@ -36,6 +36,7 @@ public class MainActivity extends AppCompatActivity {
     private Button btnStart;
     private Button btnStop;
     private Button btnLuaDemo;
+    private Button btnMemhookDemo;
 
     /** Lua-скрипты не блокируют UI-поток: рантайм крутится в отдельном потоке. */
     private final ExecutorService luaExecutor = Executors.newSingleThreadExecutor();
@@ -53,6 +54,7 @@ public class MainActivity extends AppCompatActivity {
         btnStart = findViewById(R.id.btn_start);
         btnStop = findViewById(R.id.btn_stop);
         btnLuaDemo = findViewById(R.id.btn_lua_demo);
+        btnMemhookDemo = findViewById(R.id.btn_memhook_demo);
 
         btnGrant.setOnClickListener(v -> openOverlayPermissionSettings());
         btnStart.setOnClickListener(v -> startPanel());
@@ -63,6 +65,7 @@ public class MainActivity extends AppCompatActivity {
             refreshStatus();
         });
         btnLuaDemo.setOnClickListener(v -> runLuaDemo());
+        btnMemhookDemo.setOnClickListener(v -> runMemhookDemo());
     }
 
     @Override
@@ -106,6 +109,35 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         refreshStatus();
+    }
+
+    /**
+     * Демо модуля memhook из Kotlin (MemHookDemo.kt): поиск сигнатуры в либе,
+     * inline-хук своей заглушки, проверка версии replacement, оригинал через
+     * trampoline и восстановление. Работает в фоновом потоке, вывод — в logcat.
+     */
+    private void runMemhookDemo() {
+        btnMemhookDemo.setEnabled(false);
+        statusText.setText("MemHook: выполняю тестовый сценарий… (вывод — в logcat, тег MemHook)");
+        luaExecutor.execute(() -> {
+            String report;
+            try {
+                report = MemHookDemo.INSTANCE.run();
+            } catch (Throwable t) {
+                report = "MemHook demo crashed: " + t;
+                Log.e("MemHookDemo", report, t);
+            }
+            final String r = report;
+            runOnUiThread(() -> {
+                btnMemhookDemo.setEnabled(true);
+                boolean passed = r.contains("MEMHOOK DEMO: PASS");
+                statusText.setText(passed
+                        ? "MemHook: тестовый сценарий пройден (PASS, см. logcat)"
+                        : "MemHook: сценарий не пройден:\n" + r);
+                Toast.makeText(this, passed ? "MemHook demo: PASS" : "MemHook demo: FAIL",
+                        Toast.LENGTH_LONG).show();
+            });
+        });
     }
 
     private void refreshStatus() {

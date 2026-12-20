@@ -15,3 +15,4 @@ dependencyResolutionManagement {
 rootProject.name = "OverlayPanel"
 include(":app")
 include(":lua-runtime")
+include(":memhook")
