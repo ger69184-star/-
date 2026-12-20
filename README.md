@@ -76,3 +76,24 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    разрешение на уведомления для FGS.
 3. Панель висит поверх всех приложений и сворачивается в кружок кнопкой «—».
 
+
+---
+
+## Lua-модуль (`lua-runtime/`)
+
+Встраиваемый Lua 5.4.6 через NDK: `:lua-runtime` — Android library модуль
+(`liboverlaylua.so`), подключён в `:app`.
+
+- JNI-мост (`lua_bridge.cpp`): песочница (без io/os/package/debug/require/load,
+  лимиты времени и памяти, вывод print в logcat/LogListener), ошибки скрипта
+  возвращаются строкой с traceback и не роняют приложение
+- Lua API `host`/`mem`: чтение/запись памяти процесса по адресу, `patch`/`patch_hex`,
+  `host.call`/`call_i` (arm64/x86_64), доступ к `/proc/self/maps`
+  (`host.maps`, `maps_text`, `find_module`, `module_base`)
+- Скрипты грузятся из папки приложения `filesDir/scripts/`
+  (копируются из `assets/scripts/` через `LuaScriptManager`);
+  пример `app/src/main/assets/scripts/example.lua`: прочитать 4 байта по адресу
+  из maps, вывести hex, записать обратно — запуск кнопкой «Lua: выполнить
+  example.lua» на главном экране
+- Полное описание API, песочницы и файлов модуля: [`lua-runtime/README.md`](lua-runtime/README.md)
+

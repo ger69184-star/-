@@ -8,12 +8,20 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
-import android.widget.Button;
 import android.widget.TextView;
+import android.util.Log;
+import android.widget.Button;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
+
+import com.example.overlaypanel.lua.LuaRuntime;
+import com.example.overlaypanel.lua.LuaScriptManager;
+
+import java.io.File;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Главная активити: проверка разрешения SYSTEM_ALERT_WINDOW,
@@ -27,6 +35,10 @@ public class MainActivity extends AppCompatActivity {
     private Button btnGrant;
     private Button btnStart;
     private Button btnStop;
+    private Button btnLuaDemo;
+
+    /** Lua-скрипты не блокируют UI-поток: рантайм крутится в отдельном потоке. */
+    private final ExecutorService luaExecutor = Executors.newSingleThreadExecutor();
 
     /** Запуск панели отложен до ответа по разрешению на уведомления. */
     private boolean pendingStart;
@@ -40,6 +52,7 @@ public class MainActivity extends AppCompatActivity {
         btnGrant = findViewById(R.id.btn_grant_permission);
         btnStart = findViewById(R.id.btn_start);
         btnStop = findViewById(R.id.btn_stop);
+        btnLuaDemo = findViewById(R.id.btn_lua_demo);
 
         btnGrant.setOnClickListener(v -> openOverlayPermissionSettings());
         btnStart.setOnClickListener(v -> startPanel());
@@ -48,6 +61,44 @@ public class MainActivity extends AppCompatActivity {
             stopService(new Intent(this, OverlayService.class));
             Toast.makeText(this, "Панель остановлена", Toast.LENGTH_SHORT).show();
             refreshStatus();
+        });
+        btnLuaDemo.setOnClickListener(v -> runLuaDemo());
+    }
+
+    @Override
+    protected void onDestroy() {
+        luaExecutor.shutdownNow();
+        super.onDestroy();
+    }
+
+    /**
+     * Демо Lua-модуля: копирует assets/scripts/*.lua в filesDir/scripts/
+     * и выполняет example.lua (чтение 4 байт по адресу из /proc/self/maps,
+     * вывод hex, запись обратно) в фоновом потоке. Вывод скрипта — в logcat,
+     * результат — в статус и Toast. См. lua-runtime/README.md.
+     */
+    private void runLuaDemo() {
+        btnLuaDemo.setEnabled(false);
+        statusText.setText("Lua: выполняю example.lua… (вывод — в logcat, тег LuaRuntime)");
+        luaExecutor.execute(() -> {
+            LuaRuntime.RunResult result;
+            try {
+                result = LuaScriptManager.runScript(this, "example.lua",
+                        line -> Log.i("LuaRuntime", line));
+            } catch (Exception e) {
+                result = LuaRuntime.RunResult.failure("unexpected: " + e);
+            }
+            final LuaRuntime.RunResult r = result;
+            runOnUiThread(() -> {
+                btnLuaDemo.setEnabled(true);
+                if (r.success) {
+                    statusText.setText("Lua: example.lua выполнен успешно (см. logcat)");
+                    Toast.makeText(this, "Lua example.lua: OK", Toast.LENGTH_SHORT).show();
+                } else {
+                    statusText.setText("Lua: ошибка скрипта:\n" + r.error);
+                    Toast.makeText(this, "Lua: ошибка скрипта", Toast.LENGTH_LONG).show();
+                }
+            });
         });
     }
 
